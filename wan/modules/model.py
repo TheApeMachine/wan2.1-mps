@@ -37,27 +37,38 @@ def rope_params(max_seq_len, dim, theta=10000):
 
 
 @amp.autocast(enabled=False)
-def rope_apply(x, grid_sizes, freqs):
-    n, c = x.size(2), x.size(3) // 2
-
-    # split freqs
+def prepare_rope_factors(grid_sizes, freqs, c):
+    """Precompute per-sample rotary multipliers for a given grid."""
     freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
-
-    # loop over samples
-    output = []
-    for i, (f, h, w) in enumerate(grid_sizes.tolist()):
+    factors = []
+    for f, h, w in grid_sizes.tolist():
         seq_len = f * h * w
-
-        # precompute multipliers
-        x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float32).reshape(
-            seq_len, n, -1, 2))
         freqs_i = torch.cat([
             freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
             freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
             freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
         ],
                             dim=-1).reshape(seq_len, 1, -1)
+        factors.append(freqs_i)
+    return factors
 
+
+@amp.autocast(enabled=False)
+def rope_apply(x, grid_sizes, freqs=None, rope_factors=None):
+    n, c = x.size(2), x.size(3) // 2
+
+    if rope_factors is None:
+        assert freqs is not None
+        rope_factors = prepare_rope_factors(grid_sizes, freqs, c)
+
+    # loop over samples
+    output = []
+    for i, freqs_i in enumerate(rope_factors):
+        seq_len = freqs_i.size(0)
+
+        # precompute multipliers
+        x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float32).reshape(
+            seq_len, n, -1, 2))
         # apply rotary embedding
         x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
         x_i = torch.cat([x_i, x[i, seq_len:]])
@@ -124,7 +135,7 @@ class WanSelfAttention(nn.Module):
         self.norm_q = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
         self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
 
-    def forward(self, x, seq_lens, grid_sizes, freqs):
+    def forward(self, x, seq_lens, grid_sizes, freqs=None, rope_factors=None):
         r"""
         Args:
             x(Tensor): Shape [B, L, num_heads, C / num_heads]
@@ -142,10 +153,13 @@ class WanSelfAttention(nn.Module):
             return q, k, v
 
         q, k, v = qkv_fn(x)
+        if rope_factors is None:
+            assert freqs is not None
+            rope_factors = prepare_rope_factors(grid_sizes, freqs, d // 2)
 
         x = flash_attention(
-            q=rope_apply(q, grid_sizes, freqs),
-            k=rope_apply(k, grid_sizes, freqs),
+            q=rope_apply(q, grid_sizes, rope_factors=rope_factors),
+            k=rope_apply(k, grid_sizes, rope_factors=rope_factors),
             v=v,
             k_lens=seq_lens,
             window_size=self.window_size)
@@ -280,6 +294,7 @@ class WanAttentionBlock(nn.Module):
         freqs,
         context,
         context_lens,
+        rope_factors=None,
     ):
         r"""
         Args:
@@ -288,6 +303,7 @@ class WanAttentionBlock(nn.Module):
             seq_lens(Tensor): Shape [B], length of each sequence in batch
             grid_sizes(Tensor): Shape [B, 3], the second dimension contains (F, H, W)
             freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
+            rope_factors(List[Tensor], *optional*): Precomputed rope multipliers
         """
         assert e.dtype == torch.float32
         with amp.autocast(dtype=torch.float32):
@@ -297,7 +313,7 @@ class WanAttentionBlock(nn.Module):
         # self-attention
         y = self.self_attn(
             self.norm1(x).float() * (1 + e[1]) + e[0], seq_lens, grid_sizes,
-            freqs)
+            freqs, rope_factors)
         with amp.autocast(dtype=torch.float32):
             x = x + y * e[2]
 
@@ -479,14 +495,46 @@ class WanModel(ModelMixin, ConfigMixin):
         # initialize weights
         self.init_weights()
 
+    def prepare_context(self, context, clip_fea=None):
+        """
+        Project and pad text context once for reuse across diffusion steps.
+
+        Args:
+            context (List[Tensor]):
+                List of text embeddings each with shape [L, C]
+            clip_fea (Tensor, *optional*):
+                CLIP image features for image-to-video mode
+
+        Returns:
+            Tuple[Tensor, Tensor]:
+                - projected context tensor [B, L_ctx, dim]
+                - context lengths tensor [B]
+        """
+        context_lens = torch.tensor(
+            [u.size(0) for u in context], dtype=torch.long)
+        context = self.text_embedding(
+            torch.stack([
+                torch.cat(
+                    [u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
+                for u in context
+            ]))
+
+        if clip_fea is not None:
+            context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
+            context = torch.concat([context_clip, context], dim=1)
+
+        return context, context_lens
+
     def forward(
         self,
         x,
         t,
-        context,
-        seq_len,
+        context=None,
+        seq_len=None,
         clip_fea=None,
         y=None,
+        context_embeds=None,
+        context_lens=None,
     ):
         r"""
         Forward pass through the diffusion model
@@ -496,7 +544,7 @@ class WanModel(ModelMixin, ConfigMixin):
                 List of input video tensors, each with shape [C_in, F, H, W]
             t (Tensor):
                 Diffusion timesteps tensor of shape [B]
-            context (List[Tensor]):
+            context (List[Tensor], *optional*):
                 List of text embeddings each with shape [L, C]
             seq_len (`int`):
                 Maximum sequence length for positional encoding
@@ -504,13 +552,20 @@ class WanModel(ModelMixin, ConfigMixin):
                 CLIP image features for image-to-video mode
             y (List[Tensor], *optional*):
                 Conditional video inputs for image-to-video mode, same shape as x
+            context_embeds (Tensor, *optional*):
+                Precomputed projected context tensor [B, L_ctx, dim]
+            context_lens (Tensor, *optional*):
+                Unpadded text token lengths [B]
 
         Returns:
             List[Tensor]:
                 List of denoised video tensors with original input shapes [C_out, F, H / 8, W / 8]
         """
         if self.model_type == 'i2v':
-            assert clip_fea is not None and y is not None
+            assert y is not None
+            if context_embeds is None:
+                assert clip_fea is not None
+        assert seq_len is not None
         # params
         device = self.patch_embedding.weight.device
         if self.freqs.device != device:
@@ -539,24 +594,22 @@ class WanModel(ModelMixin, ConfigMixin):
             assert e.dtype == torch.float32 and e0.dtype == torch.float32
 
         # context
-        context_lens = None
-        context = self.text_embedding(
-            torch.stack([
-                torch.cat(
-                    [u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
-                for u in context
-            ]))
-
-        if clip_fea is not None:
-            context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
-            context = torch.concat([context_clip, context], dim=1)
+        if context_embeds is None:
+            assert context is not None
+            context, context_lens = self.prepare_context(
+                context, clip_fea=clip_fea)
+        else:
+            context = context_embeds
 
         # arguments
+        rope_factors = prepare_rope_factors(
+            grid_sizes, self.freqs, (self.dim // self.num_heads) // 2)
         kwargs = dict(
             e=e0,
             seq_lens=seq_lens,
             grid_sizes=grid_sizes,
             freqs=self.freqs,
+            rope_factors=rope_factors,
             context=context,
             context_lens=context_lens)
 

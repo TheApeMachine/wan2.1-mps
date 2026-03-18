@@ -36,6 +36,63 @@ EXAMPLE_PROMPT = {
 }
 
 
+_PIPELINE_CACHE = {}
+
+
+def _pipeline_cache_key(args, device):
+    """Build a cache key for reusable generation pipelines."""
+    return (
+        args.task,
+        os.path.realpath(args.ckpt_dir),
+        str(device),
+        bool(args.t5_cpu),
+        bool(getattr(args, "t5_fsdp", False)),
+        bool(getattr(args, "dit_fsdp", False)),
+        int(getattr(args, "ulysses_size", 1)),
+        int(getattr(args, "ring_size", 1)),
+    )
+
+
+def clear_pipeline_cache():
+    """Clear in-process cached pipelines."""
+    _PIPELINE_CACHE.clear()
+
+
+def _get_or_create_pipeline(args, cfg, device):
+    key = _pipeline_cache_key(args, device)
+    cached_pipeline = _PIPELINE_CACHE.get(key)
+    if cached_pipeline is not None:
+        logging.info(f"Reusing cached pipeline for task {args.task}.")
+        return cached_pipeline
+
+    if "t2v" in args.task or "t2i" in args.task:
+        logging.info("Creating WanT2V pipeline.")
+        pipeline = wan.WanT2V(
+            config=cfg,
+            checkpoint_dir=args.ckpt_dir,
+            device_id=device,  # Use MPS/CPU device instead of local_rank
+            rank=0,  # Single device, so use rank 0
+            t5_fsdp=False,  # Disable FSDP (not supported on MPS)
+            dit_fsdp=False,  # Disable FSDP (not supported on MPS)
+            use_usp=False,  # Disable Ulysses/ring parallelism (single device)
+            t5_cpu=args.t5_cpu,
+        )
+    else:
+        logging.info("Creating WanI2V pipeline.")
+        pipeline = wan.WanI2V(
+            config=cfg,
+            checkpoint_dir=args.ckpt_dir,
+            device_id=device,  # Use MPS/CPU device instead of local_rank
+            rank=0,  # Single device, so use rank 0
+            t5_fsdp=False,  # Disable FSDP (not supported on MPS)
+            dit_fsdp=False,  # Disable FSDP (not supported on MPS)
+            use_usp=False,  # Disable Ulysses/ring parallelism (single device)
+            t5_cpu=args.t5_cpu,
+        )
+    _PIPELINE_CACHE[key] = pipeline
+    return pipeline
+
+
 def _validate_args(args):
     # Basic check
     assert args.ckpt_dir is not None, "Please specify the checkpoint directory."
@@ -265,17 +322,7 @@ def generate(args):
             args.prompt = input_prompt
             logging.info(f"Extended prompt: {args.prompt}")
 
-        logging.info("Creating WanT2V pipeline.")
-        wan_t2v = wan.WanT2V(
-            config=cfg,
-            checkpoint_dir=args.ckpt_dir,
-            device_id=device,  # Use MPS/CPU device instead of local_rank
-            rank=0,  # Single device, so use rank 0
-            t5_fsdp=False,  # Disable FSDP (not supported on MPS)
-            dit_fsdp=False,  # Disable FSDP (not supported on MPS)
-            use_usp=False,  # Disable Ulysses/ring parallelism (single device)
-            t5_cpu=args.t5_cpu,
-        )
+        wan_t2v = _get_or_create_pipeline(args, cfg, device)
 
         logging.info(
             f"Generating {'image' if 't2i' in args.task else 'video'} ...")
@@ -316,17 +363,7 @@ def generate(args):
             args.prompt = input_prompt
             logging.info(f"Extended prompt: {args.prompt}")
 
-        logging.info("Creating WanI2V pipeline.")
-        wan_i2v = wan.WanI2V(
-            config=cfg,
-            checkpoint_dir=args.ckpt_dir,
-            device_id=device,  # Use MPS/CPU device instead of local_rank
-            rank=0,  # Single device, so use rank 0
-            t5_fsdp=False,  # Disable FSDP (not supported on MPS)
-            dit_fsdp=False,  # Disable FSDP (not supported on MPS)
-            use_usp=False,  # Disable Ulysses/ring parallelism (single device)
-            t5_cpu=args.t5_cpu,
-        )
+        wan_i2v = _get_or_create_pipeline(args, cfg, device)
 
         logging.info("Generating video ...")
         video = wan_i2v.generate(

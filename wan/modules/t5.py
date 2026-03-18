@@ -98,20 +98,34 @@ class T5Attention(nn.Module):
         k = self.k(context).view(b, -1, n, c)
         v = self.v(context).view(b, -1, n, c)
 
-        # attention bias
-        attn_bias = x.new_zeros(b, n, q.size(1), k.size(1))
+        q = q.transpose(1, 2)
+        k = k.transpose(1, 2)
+        v = v.transpose(1, 2)
+
+        # attention bias/mask
+        attn_bias = None
         if pos_bias is not None:
-            attn_bias += pos_bias
+            attn_bias = pos_bias.to(dtype=q.dtype)
         if mask is not None:
             assert mask.ndim in [2, 3]
-            mask = mask.view(b, 1, 1,
-                             -1) if mask.ndim == 2 else mask.unsqueeze(1)
-            attn_bias.masked_fill_(mask == 0, torch.finfo(x.dtype).min)
+            attn_mask = mask.view(b, 1, 1,
+                                  -1) if mask.ndim == 2 else mask.unsqueeze(1)
+            mask_bias = torch.zeros_like(attn_mask, dtype=q.dtype)
+            mask_bias = mask_bias.masked_fill(attn_mask == 0,
+                                              torch.finfo(q.dtype).min)
+            attn_bias = mask_bias if attn_bias is None else (attn_bias +
+                                                             mask_bias)
 
-        # compute attention (T5 does not use scaling)
-        attn = torch.einsum('binc,bjnc->bnij', q, k) + attn_bias
-        attn = F.softmax(attn.float(), dim=-1).type_as(attn)
-        x = torch.einsum('bnij,bjnc->binc', attn, v)
+        # compute attention (T5 uses unit scale instead of 1/sqrt(d))
+        x = F.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_bias,
+            dropout_p=0.0,
+            is_causal=False,
+            scale=1.0)
+        x = x.transpose(1, 2)
 
         # output
         x = x.reshape(b, -1, n * c)

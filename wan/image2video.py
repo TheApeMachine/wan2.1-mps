@@ -6,12 +6,11 @@ import os
 import random
 import sys
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 
 import numpy as np
 import torch
-import torch.cuda.amp as amp
 import torch.distributed as dist
 import torchvision.transforms.functional as TF
 from tqdm import tqdm
@@ -24,6 +23,28 @@ from .modules.vae import WanVAE
 from .utils.fm_solvers import (FlowDPMSolverMultistepScheduler,
                                get_sampling_sigmas, retrieve_timesteps)
 from .utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
+
+
+def _is_mps_device(device):
+    return isinstance(device, torch.device) and device.type == "mps"
+
+
+def _maybe_empty_cache(device):
+    if _is_mps_device(device) and hasattr(torch, "mps") and hasattr(
+            torch.mps, "empty_cache"):
+        torch.mps.empty_cache()
+
+
+def _maybe_synchronize(device):
+    if _is_mps_device(device) and hasattr(torch, "mps") and hasattr(
+            torch.mps, "synchronize"):
+        torch.mps.synchronize()
+
+
+def _autocast_context(device, dtype):
+    if _is_mps_device(device):
+        return torch.autocast(device_type="mps", dtype=dtype)
+    return nullcontext()
 
 
 class WanI2V:
@@ -259,7 +280,7 @@ class WanI2V:
         no_sync = getattr(self.model, 'no_sync', noop_no_sync)
 
         # evaluation mode
-        with amp.autocast(dtype=self.param_dtype), torch.no_grad(), no_sync():
+        with _autocast_context(self.device, self.param_dtype), torch.no_grad(), no_sync():
 
             if sample_solver == 'unipc':
                 sample_scheduler = FlowUniPCMultistepScheduler(
@@ -285,45 +306,54 @@ class WanI2V:
             # sample videos
             latent = noise
 
+            self.model.to(self.device)
+            context_embeds, context_lens = self.model.prepare_context(
+                [context[0]], clip_fea=clip_context)
+            context_null_embeds, context_null_lens = self.model.prepare_context(
+                context_null, clip_fea=clip_context)
+
             arg_c = {
-                'context': [context[0]],
-                'clip_fea': clip_context,
                 'seq_len': max_seq_len,
+                'context_embeds': context_embeds,
+                'context_lens': context_lens,
                 'y': [y],
             }
 
             arg_null = {
-                'context': context_null,
-                'clip_fea': clip_context,
                 'seq_len': max_seq_len,
+                'context_embeds': context_null_embeds,
+                'context_lens': context_null_lens,
                 'y': [y],
             }
 
-            if offload_model:
-                torch.cuda.empty_cache()
+            context_pair_embeds = torch.cat(
+                [context_embeds, context_null_embeds], dim=0)
+            context_pair_lens = torch.cat(
+                [context_lens, context_null_lens], dim=0)
 
-            self.model.to(self.device)
             for _, t in enumerate(tqdm(timesteps)):
-                latent_model_input = [latent.to(self.device)]
-                timestep = [t]
-
-                timestep = torch.stack(timestep).to(self.device)
-
-                noise_pred_cond = self.model(
-                    latent_model_input, t=timestep, **arg_c)[0].to(
-                        torch.device('cpu') if offload_model else self.device)
                 if offload_model:
-                    torch.cuda.empty_cache()
-                noise_pred_uncond = self.model(
-                    latent_model_input, t=timestep, **arg_null)[0].to(
-                        torch.device('cpu') if offload_model else self.device)
-                if offload_model:
-                    torch.cuda.empty_cache()
+                    latent_model_input = [latent]
+                    timestep = torch.stack([t]).to(self.device)
+                    noise_pred_cond = self.model(latent_model_input, t=timestep,
+                                                 **arg_c)[0]
+                    noise_pred_uncond = self.model(latent_model_input,
+                                                   t=timestep, **arg_null)[0]
+                else:
+                    latent_model_input = [latent, latent]
+                    timestep = torch.stack([t, t]).to(self.device)
+                    noise_pred_pair = self.model(
+                        latent_model_input,
+                        t=timestep,
+                        seq_len=max_seq_len,
+                        context_embeds=context_pair_embeds,
+                        context_lens=context_pair_lens,
+                        y=[y, y],
+                    )
+                    noise_pred_cond = noise_pred_pair[0]
+                    noise_pred_uncond = noise_pred_pair[1]
                 noise_pred = noise_pred_uncond + guide_scale * (
                     noise_pred_cond - noise_pred_uncond)
-
-                latent = latent.to(
-                    torch.device('cpu') if offload_model else self.device)
 
                 temp_x0 = sample_scheduler.step(
                     noise_pred.unsqueeze(0),
@@ -333,12 +363,12 @@ class WanI2V:
                     generator=seed_g)[0]
                 latent = temp_x0.squeeze(0)
 
-                x0 = [latent.to(self.device)]
+                x0 = [latent]
                 del latent_model_input, timestep
 
             if offload_model:
                 self.model.cpu()
-                torch.cuda.empty_cache()
+                _maybe_empty_cache(self.device)
 
             if self.rank == 0:
                 videos = self.vae.decode(x0)
@@ -347,7 +377,7 @@ class WanI2V:
         del sample_scheduler
         if offload_model:
             gc.collect()
-            torch.cuda.synchronize()
+            _maybe_synchronize(self.device)
         if dist.is_initialized():
             dist.barrier()
 

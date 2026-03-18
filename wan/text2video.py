@@ -6,11 +6,10 @@ import os
 import random
 import sys
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 
 import torch
-import torch.cuda.amp as amp
 import torch.distributed as dist
 from tqdm import tqdm
 
@@ -21,6 +20,45 @@ from .modules.vae import WanVAE
 from .utils.fm_solvers import (FlowDPMSolverMultistepScheduler,
                                get_sampling_sigmas, retrieve_timesteps)
 from .utils.fm_solvers_unipc import FlowUniPCMultistepScheduler
+
+
+def _resolve_device(device_id):
+    """Resolve device_id into a torch.device while preserving MPS fallback."""
+    if isinstance(device_id, torch.device):
+        return device_id
+    if isinstance(device_id, str):
+        if device_id == "mps":
+            return torch.device(
+                "mps" if torch.backends.mps.is_available() else "cpu")
+        return torch.device(device_id)
+    if isinstance(device_id, int):
+        if device_id == -1:
+            return torch.device(
+                "mps" if torch.backends.mps.is_available() else "cpu")
+        return torch.device(f"cuda:{device_id}")
+    return torch.device(device_id)
+
+
+def _is_mps_device(device):
+    return isinstance(device, torch.device) and device.type == "mps"
+
+
+def _maybe_empty_cache(device):
+    if _is_mps_device(device) and hasattr(torch, "mps") and hasattr(
+            torch.mps, "empty_cache"):
+        torch.mps.empty_cache()
+
+
+def _maybe_synchronize(device):
+    if _is_mps_device(device) and hasattr(torch, "mps") and hasattr(
+            torch.mps, "synchronize"):
+        torch.mps.synchronize()
+
+
+def _autocast_context(device, dtype):
+    if _is_mps_device(device):
+        return torch.autocast(device_type="mps", dtype=dtype)
+    return nullcontext()
 
 
 class WanT2V:
@@ -57,7 +95,7 @@ class WanT2V:
             t5_cpu (`bool`, *optional*, defaults to False):
                 Whether to place T5 model on CPU. Only works without t5_fsdp.
         """
-        self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
+        self.device = _resolve_device(device_id)
         self.config = config
         self.rank = rank
         self.t5_cpu = t5_cpu
@@ -201,7 +239,7 @@ class WanT2V:
         no_sync = getattr(self.model, 'no_sync', noop_no_sync)
 
         # evaluation mode
-        with amp.autocast(dtype=self.param_dtype), torch.no_grad(), no_sync():
+        with _autocast_context(self.device, self.param_dtype), torch.no_grad(), no_sync():
 
             if sample_solver == 'unipc':
                 sample_scheduler = FlowUniPCMultistepScheduler(
@@ -227,20 +265,45 @@ class WanT2V:
             # sample videos
             latents = noise
 
-            arg_c = {'context': context, 'seq_len': seq_len}
-            arg_null = {'context': context_null, 'seq_len': seq_len}
+            self.model.to(self.device)
+            context_embeds, context_lens = self.model.prepare_context(context)
+            context_null_embeds, context_null_lens = self.model.prepare_context(
+                context_null)
+
+            arg_c = {
+                'seq_len': seq_len,
+                'context_embeds': context_embeds,
+                'context_lens': context_lens,
+            }
+            arg_null = {
+                'seq_len': seq_len,
+                'context_embeds': context_null_embeds,
+                'context_lens': context_null_lens,
+            }
+            context_pair_embeds = torch.cat(
+                [context_embeds, context_null_embeds], dim=0)
+            context_pair_lens = torch.cat(
+                [context_lens, context_null_lens], dim=0)
 
             for _, t in enumerate(tqdm(timesteps)):
-                latent_model_input = latents
-                timestep = [t]
-
-                timestep = torch.stack(timestep)
-
-                self.model.to(self.device)
-                noise_pred_cond = self.model(
-                    latent_model_input, t=timestep, **arg_c)[0]
-                noise_pred_uncond = self.model(
-                    latent_model_input, t=timestep, **arg_null)[0]
+                if offload_model:
+                    latent_model_input = latents
+                    timestep = torch.stack([t])
+                    noise_pred_cond = self.model(
+                        latent_model_input, t=timestep, **arg_c)[0]
+                    noise_pred_uncond = self.model(
+                        latent_model_input, t=timestep, **arg_null)[0]
+                else:
+                    latent_model_input = latents + latents
+                    timestep = torch.stack([t, t])
+                    noise_pred_pair = self.model(
+                        latent_model_input,
+                        t=timestep,
+                        seq_len=seq_len,
+                        context_embeds=context_pair_embeds,
+                        context_lens=context_pair_lens)
+                    noise_pred_cond = noise_pred_pair[0]
+                    noise_pred_uncond = noise_pred_pair[1]
 
                 noise_pred = noise_pred_uncond + guide_scale * (
                     noise_pred_cond - noise_pred_uncond)
@@ -256,7 +319,7 @@ class WanT2V:
             x0 = latents
             if offload_model:
                 self.model.cpu()
-                torch.cuda.empty_cache()
+                _maybe_empty_cache(self.device)
             if self.rank == 0:
                 videos = self.vae.decode(x0)
 
@@ -264,8 +327,7 @@ class WanT2V:
         del sample_scheduler
         if offload_model:
             gc.collect()
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
+            _maybe_synchronize(self.device)
         if dist.is_initialized():
             dist.barrier()
 
